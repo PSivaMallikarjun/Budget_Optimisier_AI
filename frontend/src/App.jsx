@@ -1,43 +1,76 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import Graph from "./Graph.jsx";
+import { DEFAULT_GRAPH, buildPlanRequest, layoutGraph, money } from "./model.js";
 
-const money = (n) => (n == null ? "–" : Number(n).toLocaleString(undefined, { maximumFractionDigits: 0 }));
-
-const SAMPLE = [
-  { name: "Payments API", history: "300, 320, 345, 360, 390, 410, 430, 455, 470, 500, 520, 545", priority: 1 },
-  { name: "Customer portal", history: "180, 185, 190, 200, 205, 210, 220, 225, 230, 240, 245, 250", priority: 2 },
-  { name: "Reporting batch", history: "90, 95, 92, 100, 98, 105, 110, 108, 115, 118, 120, 125", priority: 4 },
+const LAYERS = [
+  { id: "context", label: "Context", hint: "The business view: which services matter, what depends on what, and the budget." },
+  { id: "schematic", label: "Schematic", hint: "The technical view: each service and the hardware it would run on after a plan." },
+  { id: "approval", label: "Approval", hint: "Every suggestion the agent makes. Nothing happens until someone approves it." },
 ];
 
+const keyOf = (r) => r.action + "|" + r.service;
+
 export default function App() {
-  const [rows, setRows] = useState(SAMPLE);
-  const [budget, setBudget] = useState(60000);
-  const [headroom, setHeadroom] = useState(20);
-  const [result, setResult] = useState(null);
-  const [error, setError] = useState("");
+  const [graph, setGraph] = useState(DEFAULT_GRAPH);
+  const [layer, setLayer] = useState("context");
+  const [selected, setSelected] = useState(null);
+  const [plan, setPlan] = useState(null);
+  const [approvals, setApprovals] = useState({});
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
 
-  const update = (i, key, value) => setRows(rows.map((r, idx) => (idx === i ? { ...r, [key]: value } : r)));
+  const laid = useMemo(() => layoutGraph(graph, layer, plan), [graph, layer, plan]);
+  const node = graph.nodes.find((n) => n.id === selected);
+  const pending = plan ? plan.recommendations.filter((r) => r.requires_approval && !approvals[keyOf(r)]).length : 0;
 
-  const run = async () => {
+  const updateNode = (id, patch) =>
+    setGraph((g) => ({ ...g, nodes: g.nodes.map((n) => (n.id === id ? { ...n, ...patch } : n)) }));
+
+  const addNode = (type) => {
+    const id = `${type}-${Date.now()}`;
+    const base = type === "service"
+      ? { id, type, label: "New service", priority: 3, history: "100, 110, 120, 130, 140, 150" }
+      : { id, type, label: "New hardware option", capacity: 300, price: 4000, power_watts: 200 };
+    setGraph((g) => ({ ...g, nodes: [...g.nodes, base] }));
+    setSelected(id);
+  };
+
+  const removeNode = (id) => {
+    setGraph((g) => ({
+      ...g,
+      nodes: g.nodes.filter((n) => n.id !== id),
+      edges: g.edges.filter((e) => e.from !== id && e.to !== id),
+    }));
+    setSelected(null);
+  };
+
+  const toggleDep = (from, to) =>
+    setGraph((g) => {
+      const exists = g.edges.some((e) => e.from === from && e.to === to);
+      return {
+        ...g,
+        edges: exists
+          ? g.edges.filter((e) => !(e.from === from && e.to === to))
+          : [...g.edges, { from, to }],
+      };
+    });
+
+  const runPlan = async () => {
     setBusy(true);
     setError("");
     try {
-      const body = {
-        budget: Number(budget),
-        headroom: Number(headroom) / 100,
-        services: rows.map((r) => ({
-          name: r.name,
-          priority: Number(r.priority),
-          history: r.history.split(",").map((x) => Number(x.trim())).filter((x) => !Number.isNaN(x)),
-        })),
-      };
       const res = await fetch("/api/plan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify(buildPlanRequest(graph)),
       });
-      if (!res.ok) throw new Error((await res.json()).detail || `Request failed (${res.status})`);
-      setResult(await res.json());
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(typeof data.detail === "string" ? data.detail : "The plan could not be created. Check each box for missing or invalid values.");
+      }
+      setPlan(data);
+      setApprovals({});
+      setLayer("approval");
     } catch (e) {
       setError(String(e.message || e));
     } finally {
@@ -45,82 +78,169 @@ export default function App() {
     }
   };
 
+  const decide = (key, decision) => setApprovals((a) => ({ ...a, [key]: decision }));
+
   return (
     <div className="app">
-      <header>
-        <h1>Budget Optimiser AI</h1>
-        <p>Forecasts service demand, sizes hardware, and checks it against your budget. Every change needs your approval.</p>
+      <header className="top">
+        <div>
+          <h1>Budget Optimiser AI</h1>
+          <p>Map your services, see what they need, and approve every change before it happens.</p>
+        </div>
+        <div className="actions">
+          <button className="ghost" onClick={() => addNode("service")}>+ Service</button>
+          <button className="ghost" onClick={() => addNode("hardware")}>+ Hardware</button>
+          <button className="primary" onClick={runPlan} disabled={busy}>{busy ? "Planning…" : "Run plan"}</button>
+        </div>
       </header>
-
-      <section className="card">
-        <h2>Services</h2>
-        <p className="hint">History is monthly peak demand, oldest first, comma-separated.</p>
-        {rows.map((r, i) => (
-          <div key={i} className="svc">
-            <input value={r.name} onChange={(e) => update(i, "name", e.target.value)} placeholder="Service name" />
-            <input value={r.history} onChange={(e) => update(i, "history", e.target.value)} placeholder="300, 320, 345…" />
-            <select value={r.priority} onChange={(e) => update(i, "priority", e.target.value)}>
-              {[1, 2, 3, 4, 5].map((p) => <option key={p} value={p}>Priority {p}</option>)}
-            </select>
-            <button className="ghost" onClick={() => setRows(rows.filter((_, idx) => idx !== i))}>Remove</button>
-          </div>
-        ))}
-        <button className="ghost" onClick={() => setRows([...rows, { name: "", history: "", priority: 3 }])}>+ Add service</button>
-      </section>
-
-      <section className="card row">
-        <label>Three-year budget
-          <input type="number" value={budget} onChange={(e) => setBudget(e.target.value)} />
-        </label>
-        <label>Safety headroom (%)
-          <input type="number" value={headroom} onChange={(e) => setHeadroom(e.target.value)} />
-        </label>
-        <button className="primary" onClick={run} disabled={busy}>{busy ? "Planning…" : "Create plan"}</button>
-      </section>
 
       {error && <div className="error">{error}</div>}
 
-      {result && (
-        <>
-          <section className="card">
-            <div className="kpis">
-              <div><span>Three-year cost</span><b>{money(result.total_three_year_cost)}</b></div>
-              <div><span>Budget</span><b>{money(result.budget)}</b></div>
-              <div className={result.fits_budget ? "ok" : "bad"}>
-                <span>Status</span><b>{result.fits_budget ? "Fits budget" : "Over budget"}</b>
-              </div>
+      <nav className="layers">
+        {LAYERS.map((l) => (
+          <button key={l.id} className={layer === l.id ? "tab on" : "tab"} onClick={() => setLayer(l.id)}>
+            {l.label}
+            {l.id === "approval" && pending > 0 && <span className="badge">{pending}</span>}
+          </button>
+        ))}
+      </nav>
+      <p className="hint">{LAYERS.find((l) => l.id === layer).hint}</p>
+
+      <div className="workspace">
+        <section className="canvas card">
+          {layer === "approval"
+            ? <ApprovalPanel plan={plan} approvals={approvals} decide={decide} />
+            : <Graph laid={laid} selected={selected} onSelect={setSelected} layer={layer} />}
+        </section>
+        <aside className="inspector card">
+          <Inspector node={node} graph={graph} updateNode={updateNode} toggleDep={toggleDep} removeNode={removeNode} />
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function Inspector({ node, graph, updateNode, toggleDep, removeNode }) {
+  if (!node) {
+    return (
+      <div className="empty">
+        <h3>How to use this</h3>
+        <p>1. Click any box to view or change it.</p>
+        <p>2. Click <b>Run plan</b> to get hardware suggestions.</p>
+        <p>3. Open the <b>Approval</b> tab. Nothing is bought until someone approves it.</p>
+      </div>
+    );
+  }
+
+  if (node.type === "service") {
+    const others = graph.nodes.filter((n) => n.type === "service" && n.id !== node.id);
+    const deps = graph.edges.filter((e) => e.from === node.id).map((e) => e.to);
+    return (
+      <div className="editor">
+        <h3>Service</h3>
+        <label>Name
+          <input value={node.label} onChange={(e) => updateNode(node.id, { label: e.target.value })} />
+        </label>
+        <label>How important is it?
+          <select value={node.priority} onChange={(e) => updateNode(node.id, { priority: Number(e.target.value) })}>
+            <option value={1}>1 · Critical</option>
+            <option value={2}>2 · High</option>
+            <option value={3}>3 · Normal</option>
+            <option value={4}>4 · Low</option>
+            <option value={5}>5 · Can wait</option>
+          </select>
+        </label>
+        <label>Monthly peak demand, oldest first
+          <textarea rows={4} value={node.history} onChange={(e) => updateNode(node.id, { history: e.target.value })} />
+        </label>
+        <div className="section-label">Depends on</div>
+        {others.length === 0 && <p className="hint">No other services yet.</p>}
+        {others.map((o) => (
+          <label key={o.id} className="check">
+            <input type="checkbox" checked={deps.includes(o.id)} onChange={() => toggleDep(node.id, o.id)} />
+            {o.label}
+          </label>
+        ))}
+        <button className="danger" onClick={() => removeNode(node.id)}>Remove service</button>
+      </div>
+    );
+  }
+
+  if (node.type === "hardware") {
+    return (
+      <div className="editor">
+        <h3>Hardware option</h3>
+        <label>Name
+          <input value={node.label} onChange={(e) => updateNode(node.id, { label: e.target.value })} />
+        </label>
+        <label>Capacity (demand units per machine)
+          <input type="number" value={node.capacity} onChange={(e) => updateNode(node.id, { capacity: Number(e.target.value) })} />
+        </label>
+        <label>Price per machine
+          <input type="number" value={node.price} onChange={(e) => updateNode(node.id, { price: Number(e.target.value) })} />
+        </label>
+        <label>Power draw (watts)
+          <input type="number" value={node.power_watts} onChange={(e) => updateNode(node.id, { power_watts: Number(e.target.value) })} />
+        </label>
+        <button className="danger" onClick={() => removeNode(node.id)}>Remove option</button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="editor">
+      <h3>Budget</h3>
+      <label>Three-year budget
+        <input type="number" value={node.amount} onChange={(e) => updateNode(node.id, { amount: Number(e.target.value) })} />
+      </label>
+      <label>Safety headroom (%)
+        <input type="number" value={node.headroom} onChange={(e) => updateNode(node.id, { headroom: Number(e.target.value) })} />
+      </label>
+      <p className="hint">Headroom is extra capacity kept above the forecast peak.</p>
+    </div>
+  );
+}
+
+function ApprovalPanel({ plan, approvals, decide }) {
+  if (!plan) {
+    return (
+      <div className="empty">
+        <h3>No plan yet</h3>
+        <p>Click Run plan. The agent will suggest hardware, and each suggestion will wait here for a decision.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="approvals">
+      <div className="kpis">
+        <div><span>Three-year cost</span><b>{money(plan.total_three_year_cost)}</b></div>
+        <div><span>Budget</span><b>{money(plan.budget)}</b></div>
+        <div className={plan.fits_budget ? "ok" : "bad"}>
+          <span>Status</span><b>{plan.fits_budget ? "Fits budget" : "Over budget"}</b>
+        </div>
+      </div>
+      <h3>Suggestions</h3>
+      {plan.recommendations.map((r) => {
+        const k = keyOf(r);
+        const state = approvals[k];
+        return (
+          <div key={k} className={`rec ${state || ""}`}>
+            <div className="rec-head">
+              <b>{r.action}</b>
+              {r.requires_approval
+                ? <span className={`tag ${state || ""}`}>{state ? (state === "approved" ? "Approved" : "Rejected") : "Needs approval"}</span>
+                : <span className="tag ok">No action needed</span>}
             </div>
-          </section>
-
-          <section className="card">
-            <h2>Hardware per service</h2>
-            <table>
-              <thead><tr><th>Service</th><th>Priority</th><th>Peak demand</th><th>Hardware</th><th>Units</th><th>3-year cost</th></tr></thead>
-              <tbody>
-                {result.lines.map((l) => (
-                  <tr key={l.service}>
-                    <td>{l.service}</td><td>{l.priority}</td><td>{l.peak_demand}</td>
-                    <td>{l.sku}</td><td>{l.units}</td><td>{money(l.three_year_cost)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
-
-          <section className="card">
-            <h2>Agent recommendations</h2>
-            {result.recommendations.map((r, i) => (
-              <div key={i} className="rec">
-                <div className="rec-head">
-                  <b>{r.action}</b>
-                  {r.requires_approval && <span className="tag">Needs approval</span>}
-                </div>
-                <div className="hint">{r.service}: {r.why}</div>
+            <div className="hint">{r.service}: {r.why}</div>
+            {r.requires_approval && !state && (
+              <div className="decide">
+                <button className="primary" onClick={() => decide(k, "approved")}>Approve</button>
+                <button className="ghost" onClick={() => decide(k, "rejected")}>Reject</button>
               </div>
-            ))}
-          </section>
-        </>
-      )}
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
