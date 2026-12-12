@@ -1,3 +1,7 @@
+<img width="1652" height="1078" alt="image" src="https://github.com/user-attachments/assets/af02fb2e-50cb-46ae-a37a-d19dacf4b638" />
+
+
+
 # Budget Optimiser AI
 
 A planning agent for banking and ERP infrastructure. It forecasts demand for each service, chooses the cheapest hardware that covers the forecast with a safety margin, and checks the result against your budget. It proposes changes, and a person approves each one. It never buys or deploys anything itself.
